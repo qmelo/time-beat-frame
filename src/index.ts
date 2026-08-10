@@ -1,28 +1,37 @@
-export type KnotCurveToNext = "hold" | "linear";
+export type TimeUnit = "beats" | "seconds";
 
-export interface TempoKnot {
+export type Interpolation = "hold" | "linear";
+
+export interface Point {
   time: number;
-  bpm: number;
-  curveToNext: KnotCurveToNext;
+  value: number;
+  interpolation: Interpolation;
+}
+
+export interface TempoAutomation {
+  timeUnit: TimeUnit;
+  points: Point[];
 }
 
 /**
  * {@link TimeBeatFrame} options. Default `frameRate` is 30.
- * Without `knots`, use constant `bpm`. With `knots`, time before the first knot uses that knot's BPM (hold).
+ * Provide exactly one of `tempo` (constant) or `tempoAutomation`.
+ * With automation, time before the first point uses that point's tempo (hold).
  */
 export interface TimeBeatFrameOptions {
   frameRate?: number;
-  knots?: TempoKnot[];
-  bpm?: number;
+  tempo?: number;
+  tempoAutomation?: TempoAutomation;
 }
 
-interface ResolvedKnot {
+/** Resolved automation point in seconds. */
+interface ResolvedPoint {
   time: number;
-  bpm: number;
-  curveToNext: KnotCurveToNext;
+  value: number;
+  interpolation: Interpolation;
 }
 
-/** Converts seconds, beats, and frames. Beats follow ∫(BPM/60)dt along `knots` when set; else see {@link TimeBeatFrameOptions.bpm}. */
+/** Converts seconds, beats, and frames. Beats follow ∫(tempo/60)dt along automation when set; else constant {@link TimeBeatFrameOptions.tempo}. */
 export class TimeBeatFrame {
   readonly frameRate: number;
 
@@ -34,22 +43,39 @@ export class TimeBeatFrame {
     return v;
   }
 
-  private readonly knots: ResolvedKnot[];
-  private readonly fallbackBpm: number | undefined;
-  private readonly beatAtKnot: number[];
+  private readonly points: ResolvedPoint[];
+  private readonly fixedTempo: number | undefined;
+  private readonly beatAtPoint: number[];
 
   constructor(options: TimeBeatFrameOptions = {}) {
     this.frameRate = options.frameRate ?? 30;
-    this.fallbackBpm = options.bpm;
 
-    const raw = options.knots;
-    if (raw !== undefined && raw.length > 0) {
-      this.knots = TimeBeatFrame.normalizeKnots(raw);
-      this.beatAtKnot = TimeBeatFrame.buildBeatAtKnots(this.knots);
-    } else {
-      this.knots = [];
-      this.beatAtKnot = [];
+    const hasTempo = options.tempo !== undefined;
+    const hasAutomation = options.tempoAutomation !== undefined;
+
+    if (hasTempo === hasAutomation) {
+      throw new Error("TimeBeatFrame: provide exactly one of tempo or tempoAutomation");
     }
+
+    if (hasTempo) {
+      const tempo = options.tempo!;
+      if (tempo <= 0 || !Number.isFinite(tempo)) {
+        throw new Error("TimeBeatFrame: tempo must be a positive finite number");
+      }
+      this.fixedTempo = tempo;
+      this.points = [];
+      this.beatAtPoint = [];
+      return;
+    }
+
+    const automation = options.tempoAutomation!;
+    if (automation.points.length === 0) {
+      throw new Error("TimeBeatFrame: tempoAutomation.points must not be empty");
+    }
+
+    this.fixedTempo = undefined;
+    this.points = TimeBeatFrame.normalizeAutomation(automation);
+    this.beatAtPoint = TimeBeatFrame.buildBeatAtPoints(this.points);
   }
 
   timeToFrame(timeSeconds: number): number {
@@ -61,15 +87,15 @@ export class TimeBeatFrame {
   }
 
   timeToBeat(timeSeconds: number): number {
-    if (this.knots.length === 0) {
-      return this.timeToBeatFixedBpm(timeSeconds);
+    if (this.points.length === 0) {
+      return this.timeToBeatFixedTempo(timeSeconds);
     }
     return this.beatAtTime(timeSeconds);
   }
 
   beatToTime(beat: number): number {
-    if (this.knots.length === 0) {
-      return this.beatToTimeFixedBpm(beat);
+    if (this.points.length === 0) {
+      return this.beatToTimeFixedTempo(beat);
     }
     return this.timeAtBeat(beat);
   }
@@ -94,134 +120,204 @@ export class TimeBeatFrame {
     return new TimeBeatFrameCursor(this, this.frameToTime(frame));
   }
 
-  private timeToBeatFixedBpm(timeSeconds: number): number {
-    const bpm = this.requireFallbackBpm();
-    return (timeSeconds * bpm) / 60;
+  private timeToBeatFixedTempo(timeSeconds: number): number {
+    return (timeSeconds * this.requireFixedTempo()) / 60;
   }
 
-  private beatToTimeFixedBpm(beat: number): number {
-    const bpm = this.requireFallbackBpm();
-    return (beat * 60) / bpm;
+  private beatToTimeFixedTempo(beat: number): number {
+    return (beat * 60) / this.requireFixedTempo();
   }
 
-  private requireFallbackBpm(): number {
-    if (this.fallbackBpm === undefined || this.fallbackBpm <= 0) {
-      throw new Error("TimeBeatFrame: positive bpm is required when there are no knots");
+  private requireFixedTempo(): number {
+    if (this.fixedTempo === undefined || this.fixedTempo <= 0) {
+      throw new Error("TimeBeatFrame: positive tempo is required when there is no automation");
     }
-    return this.fallbackBpm;
+    return this.fixedTempo;
   }
 
   private beatAtTime(t: number): number {
-    const k = this.knots;
+    const p = this.points;
 
-    const k0 = TimeBeatFrame.idx(k, 0);
-    if (t <= k0.time) {
-      return TimeBeatFrame.integralSegment(t, 0, k0.time, k0.bpm, k0.bpm, "hold");
+    const p0 = TimeBeatFrame.idx(p, 0);
+    if (t <= p0.time) {
+      return TimeBeatFrame.integralSegment(t, 0, p0.time, p0.value, p0.value, "hold");
     }
 
     let i = 0;
-    while (i < k.length - 1 && t > TimeBeatFrame.idx(k, i + 1).time) {
+    while (i < p.length - 1 && t > TimeBeatFrame.idx(p, i + 1).time) {
       i += 1;
     }
 
-    if (i < k.length - 1 && t <= TimeBeatFrame.idx(k, i + 1).time) {
-      const seg0 = TimeBeatFrame.idx(k, i);
-      const seg1 = TimeBeatFrame.idx(k, i + 1);
-      const t0 = seg0.time;
-      const t1 = seg1.time;
+    if (i < p.length - 1 && t <= TimeBeatFrame.idx(p, i + 1).time) {
+      const seg0 = TimeBeatFrame.idx(p, i);
+      const seg1 = TimeBeatFrame.idx(p, i + 1);
       return (
-        TimeBeatFrame.idx(this.beatAtKnot, i) +
-        TimeBeatFrame.integralSegment(t, t0, t1, seg0.bpm, seg1.bpm, seg0.curveToNext)
+        TimeBeatFrame.idx(this.beatAtPoint, i) +
+        TimeBeatFrame.integralSegment(
+          t,
+          seg0.time,
+          seg1.time,
+          seg0.value,
+          seg1.value,
+          seg0.interpolation,
+        )
       );
     }
 
-    const last = TimeBeatFrame.idx(k, k.length - 1);
+    const last = TimeBeatFrame.idx(p, p.length - 1);
     return (
-      TimeBeatFrame.idx(this.beatAtKnot, k.length - 1) +
-      TimeBeatFrame.integralSegment(t, last.time, last.time + 1e15, last.bpm, last.bpm, "hold")
+      TimeBeatFrame.idx(this.beatAtPoint, p.length - 1) +
+      TimeBeatFrame.integralSegment(t, last.time, last.time + 1e15, last.value, last.value, "hold")
     );
   }
 
   private timeAtBeat(targetBeat: number): number {
-    const k = this.knots;
+    const p = this.points;
 
-    const k0 = TimeBeatFrame.idx(k, 0);
+    const p0 = TimeBeatFrame.idx(p, 0);
     if (targetBeat <= 0) {
-      return TimeBeatFrame.invertIntegral(0, targetBeat, 0, k0.time, k0.bpm, k0.bpm, "hold");
+      return TimeBeatFrame.invertIntegral(0, targetBeat, 0, p0.time, p0.value, p0.value, "hold");
     }
 
-    if (targetBeat <= TimeBeatFrame.idx(this.beatAtKnot, 0)) {
-      return TimeBeatFrame.invertIntegral(0, targetBeat, 0, k0.time, k0.bpm, k0.bpm, "hold");
+    if (targetBeat <= TimeBeatFrame.idx(this.beatAtPoint, 0)) {
+      return TimeBeatFrame.invertIntegral(0, targetBeat, 0, p0.time, p0.value, p0.value, "hold");
     }
 
-    for (let i = 0; i < k.length - 1; i++) {
-      const bEnd = TimeBeatFrame.idx(this.beatAtKnot, i + 1);
+    for (let i = 0; i < p.length - 1; i++) {
+      const bEnd = TimeBeatFrame.idx(this.beatAtPoint, i + 1);
       if (targetBeat <= bEnd) {
-        const seg0 = TimeBeatFrame.idx(k, i);
-        const seg1 = TimeBeatFrame.idx(k, i + 1);
-        const t0 = seg0.time;
-        const t1 = seg1.time;
+        const seg0 = TimeBeatFrame.idx(p, i);
+        const seg1 = TimeBeatFrame.idx(p, i + 1);
         return TimeBeatFrame.invertIntegral(
-          TimeBeatFrame.idx(this.beatAtKnot, i),
+          TimeBeatFrame.idx(this.beatAtPoint, i),
           targetBeat,
-          t0,
-          t1,
-          seg0.bpm,
-          seg1.bpm,
-          seg0.curveToNext,
+          seg0.time,
+          seg1.time,
+          seg0.value,
+          seg1.value,
+          seg0.interpolation,
         );
       }
     }
 
-    const last = TimeBeatFrame.idx(k, k.length - 1);
-    const bLast = TimeBeatFrame.idx(this.beatAtKnot, k.length - 1);
+    const last = TimeBeatFrame.idx(p, p.length - 1);
+    const bLast = TimeBeatFrame.idx(this.beatAtPoint, p.length - 1);
     return TimeBeatFrame.invertIntegral(
       bLast,
       targetBeat,
       last.time,
       last.time + 1e15,
-      last.bpm,
-      last.bpm,
+      last.value,
+      last.value,
       "hold",
     );
   }
 
-  private static normalizeKnots(knots: TempoKnot[]): ResolvedKnot[] {
-    const sorted = [...knots].sort((a, b) => a.time - b.time);
+  private static normalizeAutomation(automation: TempoAutomation): ResolvedPoint[] {
+    const { timeUnit, points } = automation;
+    if (timeUnit !== "beats" && timeUnit !== "seconds") {
+      throw new Error('TimeBeatFrame: timeUnit must be "beats" or "seconds"');
+    }
+
+    const sorted = [...points].sort((a, b) => a.time - b.time);
     for (let i = 1; i < sorted.length; i++) {
       if (TimeBeatFrame.idx(sorted, i).time === TimeBeatFrame.idx(sorted, i - 1).time) {
-        throw new Error("TimeBeatFrame: multiple knots at the same time are not allowed");
+        throw new Error("TimeBeatFrame: multiple points at the same time are not allowed");
       }
     }
-    for (const kn of sorted) {
-      if (kn.bpm <= 0 || !Number.isFinite(kn.bpm)) {
-        throw new Error("TimeBeatFrame: each knot's bpm must be a positive finite number");
+    for (const pt of sorted) {
+      if (pt.value <= 0 || !Number.isFinite(pt.value)) {
+        throw new Error("TimeBeatFrame: each point's value must be a positive finite number");
       }
-      if (kn.curveToNext !== "hold" && kn.curveToNext !== "linear") {
-        throw new Error('TimeBeatFrame: curveToNext must be "hold" or "linear"');
+      if (pt.interpolation !== "hold" && pt.interpolation !== "linear") {
+        throw new Error('TimeBeatFrame: interpolation must be "hold" or "linear"');
       }
     }
-    return sorted.map((kn) => ({
-      time: kn.time,
-      bpm: kn.bpm,
-      curveToNext: kn.curveToNext,
-    }));
+
+    if (timeUnit === "seconds") {
+      return sorted.map((pt) => ({
+        time: pt.time,
+        value: pt.value,
+        interpolation: pt.interpolation,
+      }));
+    }
+
+    return TimeBeatFrame.beatsToSecondsPoints(sorted);
   }
 
-  private static buildBeatAtKnots(knots: ResolvedKnot[]): number[] {
-    const n = knots.length;
+  /** Convert beat-domain points to second-domain points via ∫(60/tempo) db. */
+  private static beatsToSecondsPoints(beatPoints: Point[]): ResolvedPoint[] {
+    const n = beatPoints.length;
+    const out: ResolvedPoint[] = Array.from({ length: n });
+    const p0 = TimeBeatFrame.idx(beatPoints, 0);
+
+    // From beat 0 to first point: hold first tempo
+    let t = TimeBeatFrame.timeIntegralOverBeats(0, p0.time, p0.value, p0.value, "hold");
+    out[0] = { time: t, value: p0.value, interpolation: p0.interpolation };
+
+    for (let i = 0; i < n - 1; i++) {
+      const seg0 = TimeBeatFrame.idx(beatPoints, i);
+      const seg1 = TimeBeatFrame.idx(beatPoints, i + 1);
+      t += TimeBeatFrame.timeIntegralOverBeats(
+        seg0.time,
+        seg1.time,
+        seg0.value,
+        seg1.value,
+        seg0.interpolation,
+      );
+      out[i + 1] = { time: t, value: seg1.value, interpolation: seg1.interpolation };
+    }
+
+    return out;
+  }
+
+  /** Seconds elapsed from beat b0 to b1 under tempo ramp. */
+  private static timeIntegralOverBeats(
+    b0: number,
+    b1: number,
+    v0: number,
+    v1: number,
+    interpolation: Interpolation,
+  ): number {
+    const DB = b1 - b0;
+    if (DB <= 0) return 0;
+
+    switch (interpolation) {
+      case "hold":
+        return (60 * DB) / v0;
+      case "linear": {
+        if (Math.abs(v1 - v0) < 1e-18) {
+          return (60 * DB) / v0;
+        }
+        // ∫_0^DB 60 / (v0 + (v1-v0)/DB * u) du = 60 * DB/(v1-v0) * ln(v1/v0)
+        return ((60 * DB) / (v1 - v0)) * Math.log(v1 / v0);
+      }
+      default: {
+        const _: never = interpolation;
+        return _;
+      }
+    }
+  }
+
+  private static buildBeatAtPoints(points: ResolvedPoint[]): number[] {
+    const n = points.length;
     const out: number[] = Array.from({ length: n });
     let beat = 0;
-    const k0 = TimeBeatFrame.idx(knots, 0);
-    beat += TimeBeatFrame.integralSegment(k0.time, 0, k0.time, k0.bpm, k0.bpm, "hold");
+    const p0 = TimeBeatFrame.idx(points, 0);
+    beat += TimeBeatFrame.integralSegment(p0.time, 0, p0.time, p0.value, p0.value, "hold");
     out[0] = beat;
 
     for (let i = 0; i < n - 1; i++) {
-      const seg0 = TimeBeatFrame.idx(knots, i);
-      const seg1 = TimeBeatFrame.idx(knots, i + 1);
-      const t0 = seg0.time;
-      const t1 = seg1.time;
-      beat += TimeBeatFrame.integralSegment(t1, t0, t1, seg0.bpm, seg1.bpm, seg0.curveToNext);
+      const seg0 = TimeBeatFrame.idx(points, i);
+      const seg1 = TimeBeatFrame.idx(points, i + 1);
+      beat += TimeBeatFrame.integralSegment(
+        seg1.time,
+        seg0.time,
+        seg1.time,
+        seg0.value,
+        seg1.value,
+        seg0.interpolation,
+      );
       out[i + 1] = beat;
     }
     return out;
@@ -231,23 +327,23 @@ export class TimeBeatFrame {
     t: number,
     t0: number,
     t1: number,
-    b0: number,
-    b1: number,
-    curve: KnotCurveToNext,
+    v0: number,
+    v1: number,
+    interpolation: Interpolation,
   ): number {
     const DT = t1 - t0;
     if (DT <= 0 || t <= t0) return 0;
     const te = Math.min(t, t1);
     const δ = te - t0;
 
-    switch (curve) {
+    switch (interpolation) {
       case "hold":
-        return (δ * b0) / 60;
+        return (δ * v0) / 60;
       case "linear": {
-        return (1 / 60) * (b0 * δ + ((b1 - b0) * δ * δ) / (2 * DT));
+        return (1 / 60) * (v0 * δ + ((v1 - v0) * δ * δ) / (2 * DT));
       }
       default: {
-        const _: never = curve;
+        const _: never = interpolation;
         return _;
       }
     }
@@ -258,24 +354,24 @@ export class TimeBeatFrame {
     targetBeat: number,
     t0: number,
     t1: number,
-    b0: number,
-    b1: number,
-    curve: KnotCurveToNext,
+    v0: number,
+    v1: number,
+    interpolation: Interpolation,
   ): number {
     const deltaBeat = targetBeat - beatStart;
     const DT = t1 - t0;
     if (deltaBeat <= 0) return t0;
 
-    switch (curve) {
+    switch (interpolation) {
       case "hold": {
-        return t0 + (deltaBeat * 60) / b0;
+        return t0 + (deltaBeat * 60) / v0;
       }
       case "linear": {
-        const a = (b1 - b0) / (2 * DT);
-        const b = b0;
+        const a = (v1 - v0) / (2 * DT);
+        const b = v0;
         const c = -60 * deltaBeat;
         if (Math.abs(a) < 1e-18) {
-          return t0 + (60 * deltaBeat) / b0;
+          return t0 + (60 * deltaBeat) / v0;
         }
         const disc = b * b - 4 * a * c;
         if (disc < 0) return t1;
@@ -286,7 +382,7 @@ export class TimeBeatFrame {
         return t0 + Math.min(Math.max(δ, 0), DT);
       }
       default: {
-        const _: never = curve;
+        const _: never = interpolation;
         return _;
       }
     }

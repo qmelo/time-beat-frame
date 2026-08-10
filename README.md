@@ -2,7 +2,7 @@
 
 秒・拍・フレーム数を相互変換するTypeScriptライブラリです。
 
-固定BPMのほか、時刻ごとのBPM変化にも対応します。
+固定 tempo のほか、時刻ごとの tempo 変化（automation）にも対応します。
 
 ## Installation
 
@@ -12,26 +12,31 @@ npm i time-beat-frame
 
 ## Usage
 
-固定BPM（`knots`なし）では`bpm`が必須です。既定のフレームレートは30fpsです。
+固定 tempo（`tempoAutomation` なし）では `tempo` が必須です。
 
 ```ts
 import { TimeBeatFrame } from "time-beat-frame";
 
-const tbf = new TimeBeatFrame({ bpm: 120, frameRate: 30 });
+const tbf = new TimeBeatFrame({ tempo: 120, frameRate: 30 });
 
 tbf.timeToBeat(2); // 秒 → 拍
 tbf.beatToTime(4); // 拍 → 秒
 tbf.timeToFrame(2); // 秒 → フレーム
 ```
 
-時刻ごとにBPMを変える場合は`knots`を渡します。
+時刻ごとに tempo を変える場合は `tempoAutomation` が必須です。`timeUnit` は `"seconds"` または `"beats"` を渡します。
 
 ```ts
+import { TimeBeatFrame } from "time-beat-frame";
+
 const tbf = new TimeBeatFrame({
-  knots: [
-    { time: 0, bpm: 120, curveToNext: "hold" },
-    { time: 4, bpm: 150, curveToNext: "hold" },
-  ],
+  tempoAutomation: {
+    timeUnit: "beats",
+    points: [
+      { time: 0, value: 120, interpolation: "hold" },
+      { time: 4, value: 150, interpolation: "hold" },
+    ],
+  },
 });
 
 tbf.atTime(4).addBeat(1).toTime(); // 4秒地点から1拍進めた時間

@@ -1,7 +1,7 @@
 {
   "name": "time-beat-frame",
   "version": "0.1.0",
-  "description": "Seconds, beats, and frames with optional tempo knots (BPM ramps).",
+  "description": "Seconds, beats, and frames with constant tempo or tempo automation.",
   "license": "MIT",
   "files": [
     "dist"
