@@ -1,6 +1,6 @@
 pre-commit:
   parallel: true
   jobs:
-    - run: biome check --write --unsafe {staged_files}
-      glob: "*.{ts}"
+    - run: oxfmt {staged_files}
+      glob: "*.{cjs,js,jsx,mjs,ts,tsx}"
       stage_fixed: true
