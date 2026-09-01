@@ -120,6 +120,61 @@ export class TimeBeatFrame {
     return new TimeBeatFrameCursor(this, this.frameToTime(frame));
   }
 
+  parse(expression: string): number {
+    if (typeof expression !== "string") {
+      throw new Error("TimeBeatFrame: expression must be a string");
+    }
+
+    const input = expression.trim();
+    if (input.length === 0) {
+      throw new Error("TimeBeatFrame: expression must not be empty");
+    }
+
+    const token = /([+-]?)(\d+(?:\.\d+)?|\.\d+)([msbf])/y;
+    let cursor = this.atTime(0);
+    let previousUnit: string | undefined;
+    let index = 0;
+
+    while (index < input.length) {
+      const separator = index > 0 && /\s/.test(input[index]!);
+      while (index < input.length && /\s/.test(input[index]!)) index += 1;
+      token.lastIndex = index;
+      const match = token.exec(input);
+      if (match === null) {
+        throw new Error(`TimeBeatFrame: invalid time expression: ${expression}`);
+      }
+
+      const sign = match[1] === "-" ? -1 : 1;
+      const value = Number(match[2]) * sign;
+      const unit = match[3];
+      if (!Number.isFinite(value) || (index > 0 && match[1] === "" && !separator && !(previousUnit === "m" && unit === "s"))) {
+        throw new Error(`TimeBeatFrame: invalid time expression: ${expression}`);
+      }
+
+      switch (unit) {
+        case "m":
+          cursor = cursor.addTime(value * 60);
+          break;
+        case "s":
+          cursor = cursor.addTime(value);
+          break;
+        case "b":
+          cursor = cursor.addBeat(value);
+          break;
+        case "f":
+          cursor = cursor.addFrame(value);
+          break;
+        default:
+          throw new Error(`TimeBeatFrame: invalid time expression: ${expression}`);
+      }
+
+      previousUnit = unit;
+      index = token.lastIndex;
+    }
+
+    return cursor.toTime();
+  }
+
   private timeToBeatFixedTempo(timeSeconds: number): number {
     return (timeSeconds * this.requireFixedTempo()) / 60;
   }

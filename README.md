@@ -22,6 +22,11 @@ const tbf = new TimeBeatFrame({ tempo: 120, frameRate: 30 });
 tbf.timeToBeat(2); // 秒 → 拍
 tbf.beatToTime(4); // 拍 → 秒
 tbf.timeToFrame(2); // 秒 → フレーム
+
+// 時間式を秒に変換（m: 分、s: 秒、b: 拍、f: フレーム）
+tbf.parse("1m30s"); // 90
+tbf.parse("2s+1b"); // 2.5（tempo: 120 の場合）
+tbf.parse("1s+15f"); // 1.5（frameRate: 30 の場合）
 ```
 
 時刻ごとに tempo を変える場合は `tempoAutomation` が必須です。`timeUnit` は `"seconds"` または `"beats"` を渡します。
